@@ -240,6 +240,9 @@ class OpenAIRealtimeClient(private val context: Context) {
                                 triggerResponse()
                             }
                         }
+                        is ServerEvent.ResponseDone -> {
+                            Log.d(TAG, "Event: ResponseDone (failed=${event.failedMessage != null})")
+                        }
                         else -> Log.v(TAG, "Event: ${event::class.simpleName}")
                     }
                 } catch (e: Exception) {
@@ -341,6 +344,13 @@ class OpenAIRealtimeClient(private val context: Context) {
         val event = ClientEvent.ResponseCreate()
         sendDataChannelMessage(event.toJson())
         Log.d(TAG, "Sent response.create")
+    }
+
+    fun sendTextMessage(text: String) {
+        val event = ClientEvent.ConversationItemCreate(text)
+        sendDataChannelMessage(event.toJson())
+        Log.d(TAG, "Sent conversation.item.create (text)")
+        triggerResponse()
     }
 
     fun sendFunctionCallOutput(callId: String, output: String) {

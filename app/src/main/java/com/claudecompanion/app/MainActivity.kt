@@ -11,9 +11,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.navigation.compose.rememberNavController
 import com.claudecompanion.app.ui.navigation.AppNavigation
-import com.claudecompanion.app.ui.navigation.Routes
 import com.claudecompanion.app.ui.theme.ClaudeCompanionTheme
 
 data class ChatRequest(
@@ -41,13 +39,7 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    val navController = rememberNavController()
-
-                    AppNavigation(
-                        navController = navController,
-                        startDestination = Routes.CHAT,
-                        chatRequest = chatRequest
-                    )
+                    AppNavigation(chatRequest = chatRequest)
                 }
             }
         }

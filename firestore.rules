@@ -1,0 +1,29 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Sphere/task collections
+    match /spheres/{doc} {
+      allow read, update, delete: if true;
+    }
+    match /tasks/{doc} {
+      allow read, update, delete: if true;
+    }
+    // Legacy collections (kept during migration)
+    match /people/{doc} {
+      allow read, update, delete: if true;
+    }
+    match /projects/{doc} {
+      allow read, update, delete: if true;
+    }
+    match /ideas/{doc} {
+      allow read, update, delete: if true;
+    }
+    match /admin/{doc} {
+      allow read, update, delete: if true;
+    }
+    // Deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

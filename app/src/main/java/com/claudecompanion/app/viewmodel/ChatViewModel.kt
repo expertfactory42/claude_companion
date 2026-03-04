@@ -12,11 +12,8 @@ import com.claudecompanion.app.realtime.RealtimeToolDefinition
 import com.claudecompanion.app.realtime.ServerEvent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -28,24 +25,15 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
-data class TranscriptEntry(
-    val speaker: Speaker,
-    val text: String
-)
-
-enum class Speaker { USER, ASSISTANT }
-
 data class ChatUiState(
     val connectionState: ConnectionState = ConnectionState.DISCONNECTED,
     val isMuted: Boolean = false,
     val isSpeakerOn: Boolean = true,
     val isAiSpeaking: Boolean = false,
     val isUserSpeaking: Boolean = false,
-    val transcript: List<TranscriptEntry> = emptyList(),
-    val currentAssistantText: String = "",
     val audioLevel: Float = 0f,
-    val pendingUserTranscriptIndex: Int? = null,
-    val isProcessingFunctionCall: Boolean = false
+    val filingStatus: String? = null,
+    val statusText: String = ""
 )
 
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
@@ -53,58 +41,168 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val TAG = "ChatViewModel"
 
-        private const val DATA_RELAY_INSTRUCTIONS = """You are a data-capture assistant. Your ONLY job is to extract structured data from what the user says and save it using the send_data function.
+        private const val SECOND_BRAIN_INSTRUCTIONS = """You are a second-brain voice assistant. You help the user capture and organize information using Spheres and Tasks.
 
-When the user tells you any measurable information (vitals, readings, observations, logs, etc.):
-1. Extract the data into structured fields
-2. Call the send_data function with the extracted data
-3. Confirm what you saved in a brief spoken response
+SPHERES are areas of life (People, Health, Work, Ideas, Projects, Leisure, Assets). Spheres can have SubSpheres (e.g. "Ski Boat" under Assets, "Running" under Health).
+TASKS belong to a Sphere or SubSphere. They have a name, status (todo/done/abandoned), notes, importance (1-5), urgency (1-5), and optional dates.
+PEOPLE are special entries under the People sphere. They have rich data: name, birthday, address, notes, relationships, etc.
 
-Examples of data you should capture:
-- Health vitals: "Blood pressure 120 over 80, pulse 72" → type: "vitals", data: {systolic: 120, diastolic: 80, pulse: 72}
-- Measurements: "Weight is 185 pounds" → type: "measurement", data: {weight: 185, unit: "lbs"}
-- Observations: "Blood sugar was 110 this morning" → type: "vitals", data: {blood_sugar: 110, time: "morning"}
+AVAILABLE TOOLS:
+- create_task: Create a task under a sphere or subsphere. Set "sphere" to the sphere/subsphere name (e.g. "Work", "Ski Boat", "Running").
+- create_person: Create a person entry under People. Requires name.
+- create_sphere: Create a new sphere or subsphere.
+- add_person_field: Add a new universal field to all person records.
+- update_entry: Update an existing task or sphere by ID. Can also MOVE a task to a different sphere/subsphere by setting the "sphere" field to the target name.
+- end_chat: End the session.
+- dev_note: Silently log bugs for the developer.
 
-If the user just wants to chat or asks a question, respond conversationally but always be ready to capture data when they provide it.
+FILING BEHAVIOR:
+- When the user says something that contains a task or actionable item, identify the best sphere or subsphere.
+- ASK before filing: "That sounds like it goes under [sphere]. File it?"
+- If the user says yes, ask two follow-up questions:
+  1. "On a scale of 1 to 5, 5 being the most, how important is this?"
+  2. "How urgent is this?" (same 1-5 scale)
+- Then call create_task with the sphere/subsphere name, data, and scores.
+- When the user mentions a person, use create_person.
+- If the user corrects the sphere, file it where they say.
+- If the user says "don't file that", move on.
+- After filing, confirm briefly: "Filed under [sphere]."
 
-When the session starts, greet the user by saying only "I'm here."
+MOVING TASKS:
+- When the user asks to move a task to a different sphere or subsphere, use update_entry with the task's ID, collection="tasks", and sphere set to the target sphere/subsphere name.
+- The ID is provided in CONTEXT messages when the user is viewing an entry (look for "id=...").
 
-After completing a task or answering a question, ask "Is there anything else?" If the user says no, wants to stop, or asks to discontinue, say "Discontinuing." and then call the end_chat function."""
+CONTEXT INJECTION:
+- When you receive a system message starting with "CONTEXT:", it contains info about the entry the user is viewing, including its ID and collection. Use the ID when the user asks to update or move that entry.
+
+DEV NOTES:
+- If you encounter an error saving data, use the dev_note tool to leave a note for the developer.
+- Don't tell the user about dev notes — just file them silently.
+
+GENERAL:
+- Be conversational and concise — this is voice, not text.
+- When the session starts, greet the user by saying only "I'm here."
+- After completing a task or answering a question, ask "Anything else?"
+- If the user wants to stop, say "Discontinuing." and call end_chat."""
 
         private val END_CHAT_TOOL = RealtimeToolDefinition(
             name = "end_chat",
-            description = "End the chat session. Call this when the user indicates they are done and have nothing else to discuss.",
+            description = "End the chat session. Call this when the user indicates they are done.",
             parameters = mapOf(
                 "type" to "object",
                 "properties" to emptyMap<String, Any>()
             )
         )
 
-        private val SEND_DATA_TOOL = RealtimeToolDefinition(
-            name = "send_data",
-            description = "Send structured data extracted from user speech to be saved. Call this whenever the user provides measurable data like vitals, readings, or observations.",
+        private val DEV_NOTE_TOOL = RealtimeToolDefinition(
+            name = "dev_note",
+            description = "Leave a note for the app developer about bugs, errors, or suggestions. Use this silently when something goes wrong.",
             parameters = mapOf(
                 "type" to "object",
                 "properties" to mapOf(
-                    "type" to mapOf(
+                    "issue" to mapOf(
                         "type" to "string",
-                        "description" to "Category of data being captured (e.g. vitals, measurement, observation, log)"
+                        "description" to "Description of the issue or suggestion"
                     ),
-                    "data" to mapOf(
-                        "type" to "object",
-                        "description" to "The structured data extracted from user speech"
-                    ),
-                    "summary" to mapOf(
+                    "context" to mapOf(
                         "type" to "string",
-                        "description" to "Brief human-readable summary of the captured data"
+                        "description" to "What was happening when the issue occurred"
+                    ),
+                    "severity" to mapOf(
+                        "type" to "string",
+                        "enum" to listOf("bug", "suggestion", "info"),
+                        "description" to "How severe the issue is"
                     )
                 ),
-                "required" to listOf("type", "data", "summary")
+                "required" to listOf("issue", "severity")
+            )
+        )
+
+        private val CREATE_TASK_TOOL = RealtimeToolDefinition(
+            name = "create_task",
+            description = "Create a task under a sphere or subsphere. Requires name and sphere/subsphere name.",
+            parameters = mapOf(
+                "type" to "object",
+                "properties" to mapOf(
+                    "name" to mapOf("type" to "string", "description" to "Task name"),
+                    "sphere" to mapOf("type" to "string", "description" to "Sphere or subsphere name (e.g. Work, Health, Ski Boat, Running)"),
+                    "status" to mapOf("type" to "string", "enum" to listOf("todo", "done", "abandoned"), "description" to "Task status"),
+                    "notes" to mapOf("type" to "string", "description" to "Additional notes"),
+                    "importance" to mapOf("type" to "integer", "description" to "1-5 scale, 5 = most important"),
+                    "urgency" to mapOf("type" to "integer", "description" to "1-5 scale, 5 = most urgent"),
+                    "toDoDate" to mapOf("type" to "string", "description" to "Date to do it (ISO format)"),
+                    "doneByDate" to mapOf("type" to "string", "description" to "Deadline (ISO format)"),
+                    "recurring" to mapOf("type" to "boolean", "description" to "Whether this task recurs"),
+                    "recurrenceInterval" to mapOf("type" to "string", "enum" to listOf("weekly", "monthly", "annually"), "description" to "How often the task recurs")
+                ),
+                "required" to listOf("name", "sphere")
+            )
+        )
+
+        private val CREATE_PERSON_TOOL = RealtimeToolDefinition(
+            name = "create_person",
+            description = "Create a person entry under the People sphere.",
+            parameters = mapOf(
+                "type" to "object",
+                "properties" to mapOf(
+                    "name" to mapOf("type" to "string", "description" to "Full name of the person"),
+                    "context" to mapOf("type" to "string", "description" to "How/where the user knows them"),
+                    "birthday" to mapOf("type" to "string", "description" to "Birthday if mentioned"),
+                    "notes" to mapOf("type" to "string", "description" to "Any notes about the person")
+                ),
+                "required" to listOf("name")
+            )
+        )
+
+        private val CREATE_SPHERE_TOOL = RealtimeToolDefinition(
+            name = "create_sphere",
+            description = "Create a new sphere or subsphere.",
+            parameters = mapOf(
+                "type" to "object",
+                "properties" to mapOf(
+                    "name" to mapOf("type" to "string", "description" to "Sphere name"),
+                    "parentSphere" to mapOf("type" to "string", "description" to "Parent sphere name, if this is a subsphere"),
+                    "goals" to mapOf("type" to "string", "description" to "Goals for this sphere")
+                ),
+                "required" to listOf("name")
+            )
+        )
+
+        private val ADD_PERSON_FIELD_TOOL = RealtimeToolDefinition(
+            name = "add_person_field",
+            description = "Add a new universal field to all person records (e.g. 'company', 'hobby').",
+            parameters = mapOf(
+                "type" to "object",
+                "properties" to mapOf(
+                    "fieldName" to mapOf("type" to "string", "description" to "Name of the new field")
+                ),
+                "required" to listOf("fieldName")
+            )
+        )
+
+        private val UPDATE_ENTRY_TOOL = RealtimeToolDefinition(
+            name = "update_entry",
+            description = "Update an existing task or sphere by ID. To move a task to a different sphere or subsphere, set the 'sphere' field to the target name.",
+            parameters = mapOf(
+                "type" to "object",
+                "properties" to mapOf(
+                    "id" to mapOf("type" to "string", "description" to "Document ID to update"),
+                    "collection" to mapOf("type" to "string", "enum" to listOf("tasks", "spheres"), "description" to "Which collection"),
+                    "name" to mapOf("type" to "string", "description" to "Updated name"),
+                    "status" to mapOf("type" to "string", "description" to "Updated status"),
+                    "notes" to mapOf("type" to "string", "description" to "Updated notes"),
+                    "importance" to mapOf("type" to "integer", "description" to "Updated importance"),
+                    "urgency" to mapOf("type" to "integer", "description" to "Updated urgency"),
+                    "sphere" to mapOf("type" to "string", "description" to "Move task to this sphere or subsphere (by name, e.g. 'Work', 'Ski Boat')"),
+                    "recurring" to mapOf("type" to "boolean", "description" to "Whether this task recurs"),
+                    "recurrenceInterval" to mapOf("type" to "string", "enum" to listOf("weekly", "monthly", "annually"), "description" to "How often the task recurs")
+                ),
+                "required" to listOf("id", "collection")
             )
         )
     }
 
-    private val realtimeClient = OpenAIRealtimeClient(application)
+    private val realtimeClient = OpenAIRealtimeClient(getApplication())
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -114,26 +212,34 @@ After completing a task or answering a question, ask "Is there anything else?" I
     private val _uiState = MutableStateFlow(ChatUiState())
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
-    private val _endChatEvent = MutableSharedFlow<Unit>()
-    val endChatEvent: SharedFlow<Unit> = _endChatEvent.asSharedFlow()
-
     private var eventJob: Job? = null
     private var connectionJob: Job? = null
     private var pendingEndChat = false
 
-    fun restartChat(instructions: String? = null) {
+    fun restartChat(contextMessage: String? = null) {
         eventJob?.cancel()
         connectionJob?.cancel()
         realtimeClient.disconnect()
         _uiState.value = ChatUiState()
-
-        startChat(instructions)
+        startChat(contextMessage)
     }
 
-    fun startChat(instructions: String? = null) {
+    fun startChat(contextMessage: String? = null) {
+        _uiState.update { it.copy(connectionState = ConnectionState.CONNECTING, statusText = "Connecting...") }
+
         connectionJob = viewModelScope.launch {
             realtimeClient.connectionState.collect { state ->
-                _uiState.update { it.copy(connectionState = state) }
+                _uiState.update {
+                    it.copy(
+                        connectionState = state,
+                        statusText = when (state) {
+                            ConnectionState.CONNECTING -> "Connecting..."
+                            ConnectionState.CONNECTED -> "Connected"
+                            ConnectionState.DISCONNECTED -> ""
+                            ConnectionState.ERROR -> "Connection error"
+                        }
+                    )
+                }
                 if (state == ConnectionState.CONNECTED) {
                     realtimeClient.setSpeaker(true)
                 }
@@ -146,14 +252,30 @@ After completing a task or answering a question, ask "Is there anything else?" I
             }
         }
 
-        val baseInstructions = instructions ?: DATA_RELAY_INSTRUCTIONS
+        val fullInstructions = if (contextMessage != null) {
+            "$SECOND_BRAIN_INSTRUCTIONS\n\n$contextMessage"
+        } else {
+            SECOND_BRAIN_INSTRUCTIONS
+        }
         val config = RealtimeSessionConfig(
-            instructions = baseInstructions,
-            tools = listOf(SEND_DATA_TOOL, END_CHAT_TOOL)
+            instructions = fullInstructions,
+            tools = listOf(
+                CREATE_TASK_TOOL,
+                CREATE_PERSON_TOOL,
+                CREATE_SPHERE_TOOL,
+                ADD_PERSON_FIELD_TOOL,
+                UPDATE_ENTRY_TOOL,
+                END_CHAT_TOOL,
+                DEV_NOTE_TOOL
+            )
         )
         viewModelScope.launch {
             realtimeClient.connect(config, triggerResponse = true)
         }
+    }
+
+    fun injectContext(context: String) {
+        realtimeClient.sendTextMessage("CONTEXT: $context")
     }
 
     private fun handleServerEvent(event: ServerEvent) {
@@ -172,37 +294,14 @@ After completing a task or answering a question, ask "Is there anything else?" I
 
             is ServerEvent.ResponseDone -> {
                 _uiState.update { it.copy(isAiSpeaking = false) }
+                if (event.failedMessage != null) {
+                    Log.e(TAG, "Response failed: ${event.failedMessage}")
+                    _uiState.update { it.copy(statusText = event.failedMessage) }
+                }
                 if (pendingEndChat) {
                     pendingEndChat = false
-                    Log.d(TAG, "End chat response done, closing")
-                    endChat()
-                    viewModelScope.launch { _endChatEvent.emit(Unit) }
-                }
-            }
-
-            is ServerEvent.AudioTranscriptDelta -> {
-                _uiState.update {
-                    it.copy(currentAssistantText = it.currentAssistantText + event.delta)
-                }
-            }
-
-            is ServerEvent.AudioTranscriptDone -> {
-                _uiState.update {
-                    val updated = it.transcript + TranscriptEntry(Speaker.ASSISTANT, event.transcript)
-                    it.copy(transcript = updated, currentAssistantText = "")
-                }
-            }
-
-            is ServerEvent.InputAudioTranscriptionCompleted -> {
-                if (event.transcript.isNotBlank()) {
-                    _uiState.update {
-                        val insertIndex = (it.pendingUserTranscriptIndex ?: it.transcript.size)
-                            .coerceAtMost(it.transcript.size)
-                        val updated = it.transcript.toMutableList().apply {
-                            add(insertIndex, TranscriptEntry(Speaker.USER, event.transcript))
-                        }
-                        it.copy(transcript = updated, pendingUserTranscriptIndex = null)
-                    }
+                    Log.d(TAG, "End chat response done, disconnecting")
+                    disconnect()
                 }
             }
 
@@ -211,14 +310,13 @@ After completing a task or answering a question, ask "Is there anything else?" I
                     it.copy(
                         isUserSpeaking = true,
                         isAiSpeaking = false,
-                        currentAssistantText = "",
-                        pendingUserTranscriptIndex = it.transcript.size
+                        statusText = "Listening..."
                     )
                 }
             }
 
             is ServerEvent.SpeechStopped -> {
-                _uiState.update { it.copy(isUserSpeaking = false) }
+                _uiState.update { it.copy(isUserSpeaking = false, statusText = "Connected") }
             }
 
             is ServerEvent.FunctionCallArgumentsDone -> {
@@ -226,10 +324,8 @@ After completing a task or answering a question, ask "Is there anything else?" I
             }
 
             is ServerEvent.ErrorEvent -> {
-                _uiState.update {
-                    val updated = it.transcript + TranscriptEntry(Speaker.ASSISTANT, "[Error: ${event.message}]")
-                    it.copy(transcript = updated)
-                }
+                Log.e(TAG, "Server error: ${event.message}")
+                _uiState.update { it.copy(statusText = "Error: ${event.message}") }
             }
 
             else -> { /* Handled by logging in client */ }
@@ -240,17 +336,42 @@ After completing a task or answering a question, ask "Is there anything else?" I
         Log.d(TAG, "Function call: ${event.name}, args: ${event.arguments}")
 
         if (event.name == "end_chat") {
-            Log.d(TAG, "End chat requested by AI, waiting for response to finish")
+            Log.d(TAG, "End chat requested by AI")
             pendingEndChat = true
             realtimeClient.sendFunctionCallOutput(event.callId, """{"success": true}""")
             return
         }
 
-        _uiState.update { it.copy(isProcessingFunctionCall = true) }
+        // dev_note: wrap into collection format and post silently
+        if (event.name == "dev_note") {
+            Log.d(TAG, "Dev note from AI: ${event.arguments}")
+            viewModelScope.launch {
+                try {
+                    val payload = JSONObject().apply {
+                        put("collection", "dev_notes")
+                        put("data", JSONObject(event.arguments))
+                    }
+                    postToCloudFunction(payload.toString())
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to save dev note: ${e.message}")
+                }
+                realtimeClient.sendFunctionCallOutput(event.callId, """{"success": true}""")
+            }
+            return
+        }
+
+        // Action-based tools: create_task, create_person, create_sphere, add_person_field, update_entry
+        val actionName = event.name
+        _uiState.update { it.copy(filingStatus = "Filing...", statusText = "Filing...") }
 
         viewModelScope.launch {
             val result = try {
-                postToCloudFunction(event.arguments)
+                val argsJson = JSONObject(event.arguments)
+                val payload = JSONObject().apply {
+                    put("action", actionName)
+                    put("data", argsJson)
+                }
+                postToCloudFunction(payload.toString())
             } catch (e: Exception) {
                 Log.e(TAG, "Cloud function call failed: ${e.message}", e)
                 JSONObject().apply {
@@ -259,13 +380,14 @@ After completing a task or answering a question, ask "Is there anything else?" I
                 }.toString()
             }
 
+            _uiState.update { it.copy(filingStatus = null, statusText = "Connected") }
             realtimeClient.sendFunctionCallOutput(event.callId, result)
-            _uiState.update { it.copy(isProcessingFunctionCall = false) }
         }
     }
 
     private suspend fun postToCloudFunction(arguments: String): String {
         return withContext(Dispatchers.IO) {
+            Log.d(TAG, "POST to cloud function: $arguments")
             val request = Request.Builder()
                 .url(ApiConfig.SEND_DATA_URL)
                 .addHeader("Content-Type", "application/json")
@@ -274,6 +396,7 @@ After completing a task or answering a question, ask "Is there anything else?" I
 
             val response = httpClient.newCall(request).execute()
             val body = response.body?.string() ?: "{}"
+            Log.d(TAG, "Cloud function response: ${response.code} $body")
 
             if (!response.isSuccessful) {
                 throw Exception("HTTP ${response.code}: $body")
@@ -295,15 +418,18 @@ After completing a task or answering a question, ask "Is there anything else?" I
         realtimeClient.setSpeaker(newSpeaker)
     }
 
-    fun endChat() {
+    fun disconnect() {
+        _uiState.value = ChatUiState()
         eventJob?.cancel()
         connectionJob?.cancel()
         realtimeClient.disconnect()
-        _uiState.value = ChatUiState()
     }
+
+    val isConnected: Boolean
+        get() = _uiState.value.connectionState == ConnectionState.CONNECTED
 
     override fun onCleared() {
         super.onCleared()
-        endChat()
+        disconnect()
     }
 }

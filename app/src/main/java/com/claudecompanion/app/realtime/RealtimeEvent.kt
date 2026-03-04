@@ -56,6 +56,24 @@ sealed class ClientEvent {
         }
     }
 
+    data class ConversationItemCreate(val text: String, val role: String = "user") : ClientEvent() {
+        override fun toJson(): String {
+            return JSONObject().apply {
+                put("type", "conversation.item.create")
+                put("item", JSONObject().apply {
+                    put("type", "message")
+                    put("role", role)
+                    put("content", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("type", "input_text")
+                            put("text", text)
+                        })
+                    })
+                })
+            }.toString()
+        }
+    }
+
     data class FunctionCallOutput(val callId: String, val output: String) : ClientEvent() {
         override fun toJson(): String {
             return JSONObject().apply {
@@ -83,7 +101,7 @@ sealed class ServerEvent {
     data class OutputAudioStarted(val responseId: String) : ServerEvent()
     data class OutputAudioStopped(val responseId: String) : ServerEvent()
     data class ResponseCreated(val responseId: String) : ServerEvent()
-    data class ResponseDone(val responseId: String) : ServerEvent()
+    data class ResponseDone(val responseId: String, val failedMessage: String? = null) : ServerEvent()
     data class RateLimitsUpdated(val raw: String) : ServerEvent()
     data class ErrorEvent(val message: String, val code: String?) : ServerEvent()
     data class FunctionCallArgumentsDone(
@@ -137,9 +155,19 @@ sealed class ServerEvent {
                 "response.created" -> ResponseCreated(
                     responseId = json.optJSONObject("response")?.optString("id") ?: ""
                 )
-                "response.done" -> ResponseDone(
-                    responseId = json.optJSONObject("response")?.optString("id") ?: ""
-                )
+                "response.done" -> {
+                    val resp = json.optJSONObject("response")
+                    val status = resp?.optString("status", "")
+                    val errorMsg = if (status == "failed") {
+                        resp?.optJSONObject("status_details")
+                            ?.optJSONObject("error")
+                            ?.optString("message")
+                    } else null
+                    ResponseDone(
+                        responseId = resp?.optString("id") ?: "",
+                        failedMessage = errorMsg
+                    )
+                }
                 "rate_limits.updated" -> RateLimitsUpdated(raw = text)
                 "error" -> ErrorEvent(
                     message = json.optJSONObject("error")?.optString("message") ?: "Unknown error",
